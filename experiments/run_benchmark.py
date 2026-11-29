@@ -353,10 +353,10 @@ async def run_live_recovery_experiment(
         run_cfg["network"]["worker2_host"] = "127.0.0.1"
         run_cfg["network"]["worker2_port"] = w2_port
         run_cfg["reliability"]["rpc_deadline_ms"] = 10000
-        run_cfg["reliability"]["max_retries"] = 6
+        run_cfg["reliability"]["max_retries"] = 12
 
         async with Coordinator(
-            config=run_cfg, tokenizer=tokenizer, retry_backoff_s=0.5
+            config=run_cfg, tokenizer=tokenizer, retry_backoff_s=1.0
         ) as coord:
             await coord.check_health()
 
