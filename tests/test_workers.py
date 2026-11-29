@@ -254,3 +254,258 @@ def test_worker_bounded_queue_overload_rejection(cfg, monkeypatch):
             await _stop_worker_pair(w1_srv, w2_srv, w1_s, w2_s, w1_c, w2_c)
 
     asyncio.run(_run())
+
+
+# ---------------------------------------------------------------------------
+# Fast offline gRPC worker tests (overlap, idempotency, startup epoch, cancel)
+# ---------------------------------------------------------------------------
+
+class _MockStageEngine:
+    def __init__(self, is_stage1: bool, delay_s: float = 0.0):
+        self.is_stage1 = is_stage1
+        self.delay_s = delay_s
+        self.caches: dict[tuple[str, str], list[int]] = {}
+        self.events: list[tuple[str, str, float]] = []
+
+    def active_entries(self) -> int:
+        return len(self.caches)
+
+    def clear(self) -> None:
+        self.caches.clear()
+
+    def reset(self, request_id: str, attempt_id: str | None = None) -> int:
+        if attempt_id:
+            return 1 if self.caches.pop((request_id, attempt_id), None) is not None else 0
+        keys = [k for k in self.caches if k[0] == request_id]
+        for k in keys:
+            self.caches.pop(k, None)
+        return len(keys)
+
+    def evict_expired(self) -> int:
+        return 0
+
+    def forward(
+        self,
+        request_id: str,
+        attempt_id: str,
+        inp,
+        expected_cache_pos: int | None = None,
+        selection_mode: str = "coordinator",
+    ):
+        import torch
+
+        self.events.append((request_id, "start", time.perf_counter()))
+        if self.delay_s > 0:
+            time.sleep(self.delay_s)
+
+        key = (request_id, attempt_id)
+        hist = self.caches.setdefault(key, [])
+        if expected_cache_pos is not None and len(hist) != expected_cache_pos:
+            raise ValueError(f"Cache mismatch: expected {expected_cache_pos}, got {len(hist)}")
+
+        if self.is_stage1:
+            tokens = inp[0].tolist()
+            hist.extend(tokens)
+            self.events.append((request_id, "end", time.perf_counter()))
+            return torch.tensor([[[float(t), 1.0, 2.0, 3.0] for t in tokens]], dtype=torch.float32)
+
+        seq_len = inp.shape[1]
+        last_val = int(round(float(inp[0, -1, 0].item())))
+        hist.extend([last_val] * seq_len)
+        next_tok = (last_val + len(hist)) % 50
+        self.events.append((request_id, "end", time.perf_counter()))
+        if selection_mode == "worker":
+            return next_tok
+        logits = torch.full((1, 64), -10.0, dtype=torch.float32)
+        logits[0, next_tok] = 10.0
+        return logits
+
+
+async def _start_mock_worker_pair(
+    s1_delay_s: float = 0.0,
+    s2_delay_s: float = 0.0,
+    w1_epoch: int = 1,
+    w2_epoch: int = 1,
+):
+    s1_engine = _MockStageEngine(is_stage1=True, delay_s=s1_delay_s)
+    s2_engine = _MockStageEngine(is_stage1=False, delay_s=s2_delay_s)
+
+    w2_servicer = Worker2Servicer(engine=s2_engine, epoch=w2_epoch, queue_size=16)
+    w2_server = grpc.aio.server()
+    inference_pb2_grpc.add_Worker2ServiceServicer_to_server(w2_servicer, w2_server)
+    w2_port = w2_server.add_insecure_port("127.0.0.1:0")
+    await w2_server.start()
+    w2_servicer.start_background_loop()
+
+    w1_servicer = Worker1Servicer(
+        worker2_addr=f"127.0.0.1:{w2_port}",
+        engine=s1_engine,
+        epoch=w1_epoch,
+        queue_size=16,
+    )
+    w1_server = grpc.aio.server()
+    inference_pb2_grpc.add_Worker1ServiceServicer_to_server(w1_servicer, w1_server)
+    w1_port = w1_server.add_insecure_port("127.0.0.1:0")
+    await w1_server.start()
+    w1_servicer.start_background_loop()
+
+    w1_chan = grpc.aio.insecure_channel(f"127.0.0.1:{w1_port}")
+    w2_chan = grpc.aio.insecure_channel(f"127.0.0.1:{w2_port}")
+    return (
+        s1_engine,
+        s2_engine,
+        w1_servicer,
+        w2_servicer,
+        w1_server,
+        w2_server,
+        w1_chan,
+        w2_chan,
+        inference_pb2_grpc.Worker1ServiceStub(w1_chan),
+        inference_pb2_grpc.Worker2ServiceStub(w2_chan),
+    )
+
+
+def test_offline_true_pipeline_overlap():
+    """Verify Stage 1 begins Request B while Stage 2 is still computing Request A."""
+
+    async def _run():
+        ctx = await _start_mock_worker_pair(s1_delay_s=0.05, s2_delay_s=0.25)
+        s1_eng, s2_eng, w1_srv, w2_srv, w1_s, w2_s, w1_c, w2_c, w1_stub, _ = ctx
+        try:
+            req_a = inference_pb2.Stage1Request(
+                request_id="req-A",
+                attempt_id="att-1",
+                step_id=0,
+                worker1_epoch=1,
+                worker2_epoch=1,
+                input_ids=[1, 2],
+                cache_position=0,
+                is_prefill=True,
+                selection_mode=inference_pb2.MODE_WORKER_TOKEN_ID,
+            )
+            req_b = inference_pb2.Stage1Request(
+                request_id="req-B",
+                attempt_id="att-1",
+                step_id=0,
+                worker1_epoch=1,
+                worker2_epoch=1,
+                input_ids=[3, 4],
+                cache_position=0,
+                is_prefill=True,
+                selection_mode=inference_pb2.MODE_WORKER_TOKEN_ID,
+            )
+            r_a, r_b = await asyncio.gather(
+                w1_stub.RunPipelineStep(req_a, timeout=5.0),
+                w1_stub.RunPipelineStep(req_b, timeout=5.0),
+            )
+            assert r_a.status == inference_pb2.STATUS_OK
+            assert r_b.status == inference_pb2.STATUS_OK
+
+            # Stage 1 for req-B must finish BEFORE Stage 2 for req-A finishes
+            s1_b_end = next(t for rid, ev, t in s1_eng.events if rid == "req-B" and ev == "end")
+            s2_a_end = next(t for rid, ev, t in s2_eng.events if rid == "req-A" and ev == "end")
+            assert s1_b_end < s2_a_end, "Stage 1 blocked waiting for Stage 2 instead of overlapping!"
+        finally:
+            await _stop_worker_pair(w1_srv, w2_srv, w1_s, w2_s, w1_c, w2_c)
+
+    asyncio.run(_run())
+
+
+def test_offline_idempotency_startup_epoch_and_cancel_safety():
+    """Verify duplicate retries, conflicting payload rejection, startup epoch, and cancel safety."""
+
+    async def _run():
+        ctx = await _start_mock_worker_pair(s1_delay_s=0.05, s2_delay_s=0.05, w1_epoch=1, w2_epoch=5)
+        s1_eng, s2_eng, w1_srv, w2_srv, w1_s, w2_s, w1_c, w2_c, w1_stub, _ = ctx
+        try:
+            # Startup epoch fencing: w2_epoch=3 < 5 rejects immediately
+            stale_resp = await w1_stub.RunPipelineStep(
+                inference_pb2.Stage1Request(
+                    request_id="r-stale",
+                    attempt_id="att-1",
+                    step_id=0,
+                    worker1_epoch=1,
+                    worker2_epoch=3,
+                    input_ids=[1, 2],
+                    cache_position=0,
+                    is_prefill=True,
+                ),
+                timeout=5.0,
+            )
+            assert stale_resp.status == inference_pb2.STATUS_STALE_EPOCH
+            assert stale_resp.worker2_epoch == 5
+
+            # Valid step 0
+            req = inference_pb2.Stage1Request(
+                request_id="r-dedup",
+                attempt_id="att-1",
+                step_id=0,
+                worker1_epoch=1,
+                worker2_epoch=5,
+                input_ids=[10, 20],
+                cache_position=0,
+                is_prefill=True,
+                selection_mode=inference_pb2.MODE_WORKER_TOKEN_ID,
+            )
+            first = await w1_stub.RunPipelineStep(req, timeout=5.0)
+            assert first.status == inference_pb2.STATUS_OK
+
+            # Exact duplicate returns identical token without advancing KV cache
+            dup = await w1_stub.RunPipelineStep(req, timeout=5.0)
+            assert dup.status == inference_pb2.STATUS_OK
+            assert dup.selected_token_id == first.selected_token_id
+            assert len(s1_eng.caches[("r-dedup", "att-1")]) == 2
+            assert len(s2_eng.caches[("r-dedup", "att-1")]) == 2
+
+            # Conflicting payload for the same step_id is rejected
+            conflict = inference_pb2.Stage1Request(
+                request_id="r-dedup",
+                attempt_id="att-1",
+                step_id=0,
+                worker1_epoch=1,
+                worker2_epoch=5,
+                input_ids=[99, 88],
+                cache_position=0,
+                is_prefill=True,
+                selection_mode=inference_pb2.MODE_WORKER_TOKEN_ID,
+            )
+            conflict_resp = await w1_stub.RunPipelineStep(conflict, timeout=5.0)
+            assert conflict_resp.status == inference_pb2.STATUS_ERROR
+
+            # Client timeout mid-forward must NOT crash _process_loop
+            with pytest.raises(grpc.aio.AioRpcError):
+                await w1_stub.RunPipelineStep(
+                    inference_pb2.Stage1Request(
+                        request_id="r-timeout",
+                        attempt_id="att-1",
+                        step_id=0,
+                        worker1_epoch=1,
+                        worker2_epoch=5,
+                        input_ids=[5, 6],
+                        cache_position=0,
+                        is_prefill=True,
+                        selection_mode=inference_pb2.MODE_WORKER_TOKEN_ID,
+                    ),
+                    timeout=0.01,
+                )
+            await asyncio.sleep(0.15)
+            # Subsequent request succeeds cleanly
+            after_cancel = await w1_stub.RunPipelineStep(
+                inference_pb2.Stage1Request(
+                    request_id="r-after-cancel",
+                    attempt_id="att-1",
+                    step_id=0,
+                    worker1_epoch=1,
+                    worker2_epoch=5,
+                    input_ids=[7, 8],
+                    cache_position=0,
+                    is_prefill=True,
+                    selection_mode=inference_pb2.MODE_WORKER_TOKEN_ID,
+                ),
+                timeout=5.0,
+            )
+            assert after_cancel.status == inference_pb2.STATUS_OK
+        finally:
+            await _stop_worker_pair(w1_srv, w2_srv, w1_s, w2_s, w1_c, w2_c)
+
+    asyncio.run(_run())
