@@ -272,15 +272,12 @@ async def run_e3_grpc_batch(
     split_layer: int,
     selection_mode: str,
     max_new_tokens: int,
-    w1_host: str = "127.0.0.1",
-    w2_host: str = "127.0.0.1",
-    experiment_prefix: str = "E3_grpc",
 ) -> dict:
-    """E3/E4: Two independent gRPC worker processes (loopback or two-node network)."""
+    """E3: Two independent gRPC worker processes over loopback TCP."""
     run_cfg = copy.deepcopy(cfg)
-    run_cfg["network"]["worker1_host"] = w1_host
+    run_cfg["network"]["worker1_host"] = "127.0.0.1"
     run_cfg["network"]["worker1_port"] = w1_port
-    run_cfg["network"]["worker2_host"] = w2_host
+    run_cfg["network"]["worker2_host"] = "127.0.0.1"
     run_cfg["network"]["worker2_port"] = w2_port
     run_cfg["reliability"]["rpc_deadline_ms"] = 15000
 
@@ -302,7 +299,7 @@ async def run_e3_grpc_batch(
         if out["status"] == "COMPLETED" and out["generated_ids"] == ref_tokens[p]
     )
     return {
-        "experiment": f"{experiment_prefix}_{selection_mode}",
+        "experiment": f"E3_grpc_{selection_mode}",
         "concurrency": len(prompts),
         "split_layer": split_layer,
         "selection_mode": selection_mode,
@@ -423,11 +420,6 @@ async def run_live_recovery_experiment(
     return rows
 
 
-def _parse_host_port(addr: str) -> tuple[str, int]:
-    host, port_s = addr.rsplit(":", 1)
-    return host, int(port_s)
-
-
 def main() -> None:
     parser = argparse.ArgumentParser(description="Run Parallel LLM Inference benchmarks")
     parser.add_argument("--config", type=str, default="config.yaml")
@@ -435,10 +427,6 @@ def main() -> None:
     parser.add_argument("--device", type=str, default="cpu")
     parser.add_argument("--quick", action="store_true", help="Run a fast smoke matrix")
     parser.add_argument("--include-recovery", action="store_true", help="Run live SIGKILL recovery")
-    parser.add_argument("--e4-only", action="store_true", help="Benchmark external two-node workers")
-    parser.add_argument("--worker1-addr", type=str, default="127.0.0.1:50051")
-    parser.add_argument("--worker2-addr", type=str, default="127.0.0.1:50052")
-    parser.add_argument("--split-layer", type=int, default=3)
     args = parser.parse_args()
 
     cfg = load_config(args.config)
@@ -468,56 +456,6 @@ def main() -> None:
         row, refs = run_e1_baseline(baseline, batch, max_new_tokens)
         ref_tokens_all.update(refs)
         summary_rows.append(row)
-
-    if args.e4_only:
-        w1_host, w1_port = _parse_host_port(args.worker1_addr)
-        w2_host, w2_port = _parse_host_port(args.worker2_addr)
-        print(f"[E4 RCE] Waiting for workers at {args.worker1_addr} and {args.worker2_addr}...")
-        asyncio.run(_wait_for_workers(args.worker1_addr, args.worker2_addr, timeout_s=120.0))
-        asyncio.run(
-            run_e3_grpc_batch(
-                cfg,
-                baseline.tokenizer,
-                [PROMPTS[0]],
-                ref_tokens_all,
-                w1_port,
-                w2_port,
-                args.split_layer,
-                "worker",
-                4,
-                w1_host=w1_host,
-                w2_host=w2_host,
-                experiment_prefix="E4_rce",
-            )
-        )
-        for mode in modes:
-            for c in concurrencies:
-                batch = PROMPTS[:c]
-                print(f"[E4 RCE] split={args.split_layer}, mode={mode}, concurrency={c}...")
-                row = asyncio.run(
-                    run_e3_grpc_batch(
-                        cfg,
-                        baseline.tokenizer,
-                        batch,
-                        ref_tokens_all,
-                        w1_port,
-                        w2_port,
-                        args.split_layer,
-                        mode,
-                        max_new_tokens,
-                        w1_host=w1_host,
-                        w2_host=w2_host,
-                        experiment_prefix="E4_rce",
-                    )
-                )
-                summary_rows.append(row)
-        e4_csv = results_dir / "e4_two_node_summary.csv"
-        with open(e4_csv, "w", newline="", encoding="utf-8") as f:
-            writer = csv.DictWriter(f, fieldnames=list(summary_rows[0].keys()))
-            writer.writeheader()
-            writer.writerows(summary_rows)
-        print(f"Saved E4 two-node summary to {e4_csv}")
-        return
 
     # E2: In-process split (split=3) across concurrencies
     for c in concurrencies:
