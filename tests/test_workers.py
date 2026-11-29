@@ -288,12 +288,14 @@ class _MockStageEngine:
         self,
         request_id: str,
         attempt_id: str,
-        inp,
+        input_ids=None,
+        hidden_states=None,
         expected_cache_pos: int | None = None,
         selection_mode: str = "coordinator",
     ):
         import torch
 
+        inp = input_ids if self.is_stage1 else hidden_states
         self.events.append((request_id, "start", time.perf_counter()))
         if self.delay_s > 0:
             time.sleep(self.delay_s)
