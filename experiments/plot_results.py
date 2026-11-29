@@ -123,6 +123,37 @@ def plot_recovery(rec_csv: Path, out_dir: Path) -> None:
     plt.close(fig)
 
 
+def plot_loopback_vs_two_node(df_local: pd.DataFrame, e4_csv: Path, out_dir: Path) -> None:
+    if not e4_csv.exists():
+        return
+    df_e4 = pd.read_csv(e4_csv)
+    fig, axes = plt.subplots(1, 2, figsize=(11, 4.5))
+
+    for mode, label in [("coordinator", "Mode A (Logits)"), ("worker", "Mode B (Worker Argmax)")]:
+        e3 = df_local[
+            (df_local["experiment"] == f"E3_grpc_{mode}") & (df_local["split_layer"] == 3)
+        ].sort_values("concurrency")
+        e4 = df_e4[df_e4["experiment"] == f"E4_rce_{mode}"].sort_values("concurrency")
+        if not e3.empty:
+            axes[0].plot(e3["concurrency"], e3["aggregate_tokens_per_sec"], marker="o", linestyle="--", label=f"E3 Loopback {label}")
+            axes[1].plot(e3["concurrency"], e3["p50_tpot_ms"], marker="o", linestyle="--", label=f"E3 Loopback {label}")
+        if not e4.empty:
+            axes[0].plot(e4["concurrency"], e4["aggregate_tokens_per_sec"], marker="s", linewidth=2, label=f"E4 Two-Node {label}")
+            axes[1].plot(e4["concurrency"], e4["p50_tpot_ms"], marker="s", linewidth=2, label=f"E4 Two-Node {label}")
+
+    axes[0].set_title("Throughput: Loopback (E3) vs. Two-Node RCE (E4)")
+    axes[0].set_ylabel("Aggregate Throughput (tokens/sec)")
+    axes[1].set_title("Median Token Latency: Loopback (E3) vs. Two-Node RCE (E4)")
+    axes[1].set_ylabel("p50 TPOT (ms)")
+    for ax in axes:
+        ax.set_xlabel("Concurrent Requests")
+        ax.grid(True, linestyle="--", alpha=0.4)
+        ax.legend(fontsize=8)
+    fig.tight_layout()
+    fig.savefig(out_dir / "loopback_vs_two_node.png", dpi=180)
+    plt.close(fig)
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description="Plot Parallel LLM Inference benchmark results")
     parser.add_argument("--results-dir", type=str, default="results")
@@ -144,6 +175,7 @@ def main() -> None:
     plot_communication_bytes(df, out_dir)
     plot_stage_balance(df, out_dir)
     plot_recovery(results_dir / "recovery_results.csv", out_dir)
+    plot_loopback_vs_two_node(df, results_dir / "e4_two_node_summary.csv", out_dir)
     print(f"Saved plots to {out_dir}")
 
 
