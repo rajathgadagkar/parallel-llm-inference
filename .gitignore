@@ -25,6 +25,7 @@ models/
 
 # Experiment outputs & logs
 *.log
+.run/
 results/*
 !results/.gitkeep
 outputs/
