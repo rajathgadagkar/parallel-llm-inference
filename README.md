@@ -154,8 +154,10 @@ parallel-llm-inference/
 │   ├── start_workers.sh        # Launches independent Worker 1 & Worker 2 processes
 │   ├── stop_workers.sh         # Cleanly stops both worker processes
 │   └── inject_failure.sh       # Sends SIGKILL to a worker and restarts it with epoch+1
+├── .github/workflows/ci.yml    # GitHub Actions CI (proto check + 40 pytest tests)
 ├── results/                    # Raw CSV outputs, environment.json, and plots (gitignored)
 ├── config.yaml
+├── report.pdf                  # Final project report (Team 62)
 ├── requirements.txt
 └── README.md
 ```
